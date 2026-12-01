@@ -1823,7 +1823,8 @@ async function handleCreateAppointment(e: React.FormEvent) {
       customerName: appt.customerName,
       customerPhone: appt.customerPhone,
       location: appt.location,
-      serviceDate: appt.serviceDate,
+      // Ô chọn ngày chỉ nhận dạng yyyy-mm-dd; dữ liệu cũ có thể lưu dd/mm/yyyy.
+      serviceDate: appt.serviceDate ? normalizeBulkDate(appt.serviceDate) : "",
       startTime: appt.startTime,
       endTime: appt.endTime,
       totalServiceAmount: appt.totalServiceAmount ? formatCommaNumber(appt.totalServiceAmount) : "",
@@ -1849,7 +1850,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
         customerName: editForm.customerName.trim(),
         customerPhone: editForm.customerPhone.trim(),
         location: editForm.location.trim() || "Đà Nẵng",
-        serviceDate: editForm.serviceDate,
+        serviceDate: editForm.serviceDate || a.serviceDate,
         startTime: editForm.startTime,
         endTime: editForm.endTime,
         totalServiceAmount: total,
@@ -2097,7 +2098,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
             />
             <input
               type="date"
-              value={formatDateDMY(editForm.serviceDate)}
+              value={editForm.serviceDate}
               onChange={(e) => setEditForm({ ...editForm, serviceDate: e.target.value })}
               className="px-3 py-2 rounded-xl bg-white/85 border border-white text-sm"
             />
