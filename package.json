@@ -1,7 +1,7 @@
 {
   "name": "litschedule",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -54,7 +54,9 @@
             "x64"
           ]
         }
-      ]
-    }
+      ],
+      "icon": "build/icon.png"
+    },
+    "icon": "build/icon.png"
   }
 }
