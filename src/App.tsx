@@ -971,6 +971,7 @@ export function App() {
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
   const [searchText, setSearchText] = useState("");
   const [selectedCustomerKey, setSelectedCustomerKey] = useState<string | null>(null);
+  const [expandedUpcomingId, setExpandedUpcomingId] = useState<string | null>(null);
   const [conflictAlert, setConflictAlert] = useState<string | null>(null);
   const [payAmountInput, setPayAmountInput] = useState<Record<string, string>>({});
 
@@ -2832,10 +2833,17 @@ async function handleCreateAppointment(e: React.FormEvent) {
       }).map((item) => {
                       const isTodayItem = item.serviceDate === todayKey;
                       const noteDisplay = item.notes?.trim() || item.location?.trim() || "Không có ghi chú";
+                      const isExpanded = expandedUpcomingId === item.id;
                       return (
-                        <div
-                          key={item.id}
-                          className="py-3 flex flex-wrap items-center justify-between gap-2 text-sm"
+                        <div key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedUpcomingId(isExpanded ? null : item.id)}
+                          aria-expanded={isExpanded}
+                          title={isExpanded ? "Thu gọn chi tiết" : "Xem và sửa chi tiết dịch vụ"}
+                          className={`w-full text-left py-3 px-2 -mx-2 rounded-xl flex flex-wrap items-center justify-between gap-2 text-sm cursor-pointer transition ${
+                            isExpanded ? "bg-white/75" : "hover:bg-white/60"
+                          }`}
                         >
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                             {isTodayItem && (
@@ -2843,7 +2851,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
                                 Hôm nay
                               </span>
                             )}
-                            <span className="font-bold text-slate-900">
+                            <span className="font-bold text-slate-900 hover:text-sky-700">
                               {item.customerName} — {item.serviceContent}
                             </span>
                             <span className="text-slate-400">•</span>
@@ -2855,6 +2863,11 @@ async function handleCreateAppointment(e: React.FormEvent) {
                             <span className="text-slate-400">•</span>
                             <span className="text-slate-600">{noteDisplay}</span>
                           </div>
+                          <ChevronRight
+                            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${isExpanded ? "rotate-90" : ""}`}
+                          />
+                        </button>
+                        {isExpanded && <div className="pb-3">{renderAppointmentCard(item)}</div>}
                         </div>
                       );
                     })}
