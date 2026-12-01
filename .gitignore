@@ -25,3 +25,4 @@ dist-ssr
 release-win64/
 dist/
 node_modules/
+release-exe/

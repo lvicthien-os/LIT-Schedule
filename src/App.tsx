@@ -101,6 +101,7 @@ interface DrivePayload {
   updatedAt: string;
   appointments: Appointment[];
   expenses: BoothExpense[];
+  deletedIds?: string[];
 }
 
 interface SavedDriveAuth {
@@ -115,6 +116,8 @@ const CLIENT_ID_STORAGE = "lit_schedule_gdrive_client_id_v1";
 const AUTH_STORAGE = "lit_schedule_gdrive_auth_v1";
 const APPOINTMENTS_KEY = "lit_schedule_gdrive_appts_v1";
 const EXPENSES_KEY = "lit_schedule_gdrive_exps_v1";
+const DELETED_IDS_KEY = "lit_schedule_deleted_ids_v1";
+const LOCAL_UPDATED_KEY = "lit_schedule_local_updated_v1";
 const DRIVE_FILE_NAME = "LITSchedule_data.json";
 const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
 const WEEKDAYS_VI = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
@@ -227,7 +230,7 @@ function parseBulkLine(line: string): {
     }
 
     const moneyCandidate = token.replace(/[^0-9]/g, "");
-    const looksLikeMoney = moneyCandidate.length >= 4 && token.replace(/[0-9,\.\s₫đvnVNĐ]/g, "").length === 0;
+    const looksLikeMoney = moneyCandidate.length >= 4 && token.replace(/[0-9,.\s₫đvnVNĐ]/g, "").length === 0;
     if (looksLikeMoney) {
       const val = parseMoneyInput(token);
       if (totalServiceAmount === 0) {
@@ -260,6 +263,11 @@ function parseBulkLine(line: string): {
   };
 }
 
+/** Tạo id gần như không thể trùng (thời gian + ngẫu nhiên). */
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.toUpperCase();
+}
+
 function getPaidAmount(a: Appointment): number {
   const extra = a.installments.reduce((sum, item) => sum + item.amount, 0);
   return Math.max(a.depositAmount, a.depositAmount + extra);
@@ -271,6 +279,175 @@ function getRemainingAmount(a: Appointment): number {
 
 function getAppointmentBoothCost(a: Appointment): number {
   return Math.max(0, (a.materialCost || 0) + (a.laborCost || 0));
+}
+
+interface CustomerReceipt {
+  id: string;
+  appointmentId: string;
+  date: string;
+  customerName: string;
+  customerPhone: string;
+  serviceContent: string;
+  kind: "Đặt cọc" | "Thanh toán đợt";
+  amount: number;
+  note: string;
+}
+
+/** Mọi khoản tiền đã thu từ khách (đặt cọc + các đợt thanh toán), bỏ qua lịch đã hủy. */
+function buildCustomerReceipts(appts: Appointment[]): CustomerReceipt[] {
+  const list: CustomerReceipt[] = [];
+  for (const a of appts) {
+    if (a.workStatus === "Đã hủy") continue;
+    if ((a.depositAmount || 0) > 0) {
+      list.push({
+        id: `${a.id}-coc`,
+        appointmentId: a.id,
+        date: a.serviceDate,
+        customerName: a.customerName,
+        customerPhone: a.customerPhone,
+        serviceContent: a.serviceContent,
+        kind: "Đặt cọc",
+        amount: a.depositAmount,
+        note: "Tiền cọc (tính theo ngày làm dịch vụ)",
+      });
+    }
+    for (const ins of a.installments || []) {
+      if (!(ins.amount > 0)) continue;
+      list.push({
+        id: `${a.id}-${ins.id}`,
+        appointmentId: a.id,
+        date: ins.paidAt || a.serviceDate,
+        customerName: a.customerName,
+        customerPhone: a.customerPhone,
+        serviceContent: a.serviceContent,
+        kind: "Thanh toán đợt",
+        amount: ins.amount,
+        note: ins.note || "",
+      });
+    }
+  }
+  return list.sort((x, y) => (x.date < y.date ? 1 : x.date > y.date ? -1 : 0));
+}
+
+interface MonthlyStat {
+  month: string; // yyyy-mm
+  customerIncome: number;
+  otherIncome: number;
+  totalIncome: number;
+  material: number;
+  labor: number;
+  other: number;
+  totalExpense: number;
+  profit: number;
+}
+
+function emptyMonthlyStat(month: string): MonthlyStat {
+  return {
+    month,
+    customerIncome: 0,
+    otherIncome: 0,
+    totalIncome: 0,
+    material: 0,
+    labor: 0,
+    other: 0,
+    totalExpense: 0,
+    profit: 0,
+  };
+}
+
+/** Tổng hợp thu chi theo tháng, sắp xếp tăng dần theo tháng. */
+function buildMonthlyStats(appts: Appointment[], exps: BoothExpense[]): MonthlyStat[] {
+  const map = new Map<string, MonthlyStat>();
+  const get = (dateKey: string) => {
+    const month = (dateKey || "").slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month)) return null;
+    let m = map.get(month);
+    if (!m) {
+      m = emptyMonthlyStat(month);
+      map.set(month, m);
+    }
+    return m;
+  };
+
+  for (const r of buildCustomerReceipts(appts)) {
+    const m = get(r.date);
+    if (m) m.customerIncome += r.amount;
+  }
+  for (const a of appts) {
+    if (a.workStatus === "Đã hủy") continue;
+    const m = get(a.serviceDate);
+    if (!m) continue;
+    m.material += a.materialCost || 0;
+    m.labor += a.laborCost || 0;
+  }
+  for (const e of exps) {
+    const m = get(e.date);
+    if (!m) continue;
+    const cat = e.category as string;
+    if (cat === "Thu") m.otherIncome += e.amount;
+    else if (cat === "Tiền vật tư") m.material += e.amount;
+    else if (cat === "Chi phí công thợ" || cat === "Nhân công") m.labor += e.amount;
+    else m.other += e.amount;
+  }
+
+  return Array.from(map.values())
+    .map((m) => {
+      const totalIncome = m.customerIncome + m.otherIncome;
+      const totalExpense = m.material + m.labor + m.other;
+      return { ...m, totalIncome, totalExpense, profit: totalIncome - totalExpense };
+    })
+    .sort((x, y) => (x.month < y.month ? -1 : x.month > y.month ? 1 : 0));
+}
+
+/**
+ * Gộp danh sách theo id: giữ mục chỉ có ở một bên, mục có ở cả hai bên thì lấy theo bên
+ * được sửa gần hơn, và loại bỏ mục đã bị xóa ở bất kỳ bên nào.
+ */
+function mergeById<T extends { id: string }>(local: T[], remote: T[], deleted: Set<string>, preferRemote: boolean): T[] {
+  const map = new Map<string, T>();
+  for (const item of local) map.set(item.id, item);
+  for (const item of remote) {
+    if (!map.has(item.id) || preferRemote) map.set(item.id, item);
+  }
+  return Array.from(map.values()).filter((item) => !deleted.has(item.id));
+}
+
+function normalizeExpenseCategory(e: BoothExpense): BoothExpense {
+  return (e.category as string) === "Nhân công" ? { ...e, category: "Chi phí công thợ" } : e;
+}
+
+function formatMonthLabel(month: string): string {
+  const [y, m] = month.split("-");
+  return y && m ? `Tháng ${Number(m)}/${y}` : month;
+}
+
+/** Nhãn thay đổi so với tháng trước. inverse = true cho chi phí (tăng là xấu). */
+function ChangeBadge({ current, previous, inverse = false }: { current: number; previous: number; inverse?: boolean }) {
+  const pct = percentChange(current, previous);
+  if (pct === null) {
+    return <span className="text-[11px] text-slate-500">Tháng trước chưa có</span>;
+  }
+  if (Math.abs(pct) < 0.05) {
+    return <span className="text-[11px] text-slate-500">= như tháng trước</span>;
+  }
+  const up = pct > 0;
+  const good = inverse ? !up : up;
+  return (
+    <span className={`text-[11px] font-semibold ${good ? "text-emerald-700" : "text-rose-600"}`}>
+      {up ? "▲" : "▼"} {Math.abs(pct).toLocaleString("en-US", { maximumFractionDigits: 1 })}% so với tháng trước
+    </span>
+  );
+}
+
+function shiftMonth(month: string, delta: number): string {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function percentChange(current: number, previous: number): number | null {
+  if (previous === 0) return current === 0 ? 0 : null;
+  return ((current - previous) / Math.abs(previous)) * 100;
 }
 
 function toMinutes(hhmm: string): number {
@@ -662,7 +839,7 @@ function parseAppointmentsCsvText(rawCsv: string): {
     };
 
     imported.push({
-      id: (idxId >= 0 && cols[idxId]) ? cols[idxId] : "APT-" + Math.floor(10000 + Math.random() * 90000),
+      id: (idxId >= 0 && cols[idxId]) ? cols[idxId] : makeId("APT"),
       serviceContent,
       customerName,
       customerPhone: idxPhone >= 0 ? cols[idxPhone] || "" : "",
@@ -750,6 +927,45 @@ export function App() {
     expenses,
   });
   latestDataRef.current = { appointments, expenses };
+
+  // Danh sách id đã xóa (để khi gộp với Drive không bị "sống lại") và thời điểm sửa gần nhất trên máy.
+  const deletedIdsRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem(DELETED_IDS_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set<string>(Array.isArray(arr) ? arr : []);
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
+
+  function rememberDeletedIds(ids: string[]) {
+    ids.forEach((id) => deletedIdsRef.current.add(id));
+    try {
+      localStorage.setItem(DELETED_IDS_KEY, JSON.stringify(Array.from(deletedIdsRef.current)));
+    } catch {
+      // bỏ qua
+    }
+  }
+
+  function markLocalUpdated(iso: string = new Date().toISOString()) {
+    try {
+      localStorage.setItem(LOCAL_UPDATED_KEY, iso);
+    } catch {
+      // bỏ qua
+    }
+  }
+
+  function buildPayload(appts: Appointment[], exps: BoothExpense[]): DrivePayload {
+    return {
+      updatedAt: new Date().toISOString(),
+      appointments: appts,
+      expenses: exps,
+      deletedIds: Array.from(deletedIdsRef.current),
+    };
+  }
 
   const [bulkText, setBulkText] = useState<string>("");
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
@@ -946,27 +1162,74 @@ export function App() {
     return null;
   }
 
-  async function pushToDrive(token: string, nextAppts: Appointment[], nextExps: BoothExpense[], emailLabel?: string) {
+  /**
+   * Đồng bộ hai chiều: tải bản trên Drive, gộp với dữ liệu trên máy (không ghi đè, không làm mất
+   * lịch/khoản mới ở bất kỳ bên nào), cập nhật lại máy và đẩy bản đã gộp lên Drive.
+   * localIsNewest = true khi vừa sửa trên máy, để bản trên máy thắng nếu cùng một mục bị sửa ở hai nơi.
+   */
+  async function syncWithDrive(
+    token: string,
+    localAppts: Appointment[],
+    localExps: BoothExpense[],
+    emailLabel: string | undefined,
+    localIsNewest: boolean
+  ) {
+    const label = emailLabel || savedAuth?.email || "";
+    const remote = await downloadDrivePayload(token);
+    let mergedAppts = localAppts;
+    let mergedExps = localExps;
+    let created = false;
+
+    if (remote) {
+      rememberDeletedIds(remote.deletedIds || []);
+      const deleted = deletedIdsRef.current;
+      let localUpdatedAt = "";
+      try {
+        localUpdatedAt = localStorage.getItem(LOCAL_UPDATED_KEY) || "";
+      } catch {
+        // bỏ qua
+      }
+      const preferRemote = !localIsNewest && (remote.updatedAt || "") > localUpdatedAt;
+      const remAppts = Array.isArray(remote.appointments) ? remote.appointments : [];
+      const remExps = Array.isArray(remote.expenses) ? remote.expenses.map(normalizeExpenseCategory) : [];
+      mergedAppts = mergeById(localAppts, remAppts, deleted, preferRemote);
+      mergedExps = mergeById(localExps.map(normalizeExpenseCategory), remExps, deleted, preferRemote);
+    } else {
+      created = true;
+    }
+
+    const payload = buildPayload(mergedAppts, mergedExps);
+    await uploadDrivePayload(token, payload);
+    markLocalUpdated(payload.updatedAt);
+    if (mergedAppts !== localAppts) setAppointments(mergedAppts);
+    if (mergedExps !== localExps) setExpenses(mergedExps);
+    setDriveStatus(
+      `${created ? "Đã tạo file trên" : "Đã đồng bộ (gộp) với"} Google Drive${label ? ` (${label})` : ""} • ${DRIVE_FILE_NAME}`
+    );
+  }
+
+  async function runSync(
+    token: string,
+    localAppts: Appointment[],
+    localExps: BoothExpense[],
+    emailLabel: string | undefined,
+    localIsNewest: boolean
+  ) {
     setIsSyncing(true);
     const label = emailLabel || savedAuth?.email || "";
     try {
-      await uploadDrivePayload(token, {
-        updatedAt: new Date().toISOString(),
-        appointments: nextAppts,
-        expenses: nextExps,
-      });
-      setDriveStatus(`Đã đồng bộ Google Drive${label ? ` (${label})` : ""} • ${DRIVE_FILE_NAME}`);
+      await syncWithDrive(token, localAppts, localExps, label, localIsNewest);
     } catch (err) {
       if (err instanceof Error && err.message === "TOKEN_EXPIRED") {
         const refreshed = await requestFreshToken({ interactive: false, emailHint: label });
         if (refreshed) {
-          await uploadDrivePayload(refreshed, {
-            updatedAt: new Date().toISOString(),
-            appointments: nextAppts,
-            expenses: nextExps,
-          });
-          setDriveStatus(`Đã đồng bộ Google Drive${label ? ` (${label})` : ""} • ${DRIVE_FILE_NAME}`);
-          return;
+          try {
+            await syncWithDrive(refreshed, localAppts, localExps, label, localIsNewest);
+            return;
+          } catch (err2) {
+            setDriveStatus(err2 instanceof Error ? err2.message : "Lỗi đồng bộ Google Drive");
+            return;
+          }
         }
       }
       setDriveStatus(err instanceof Error ? err.message : "Lỗi đồng bộ Google Drive");
@@ -975,35 +1238,12 @@ export function App() {
     }
   }
 
+  async function pushToDrive(token: string, nextAppts: Appointment[], nextExps: BoothExpense[], emailLabel?: string) {
+    await runSync(token, nextAppts, nextExps, emailLabel, true);
+  }
+
   async function pullAndMergeFromDrive(token: string, emailLabel?: string) {
-    setIsSyncing(true);
-    const label = emailLabel || savedAuth?.email || "";
-    try {
-      const remote = await downloadDrivePayload(token);
-      if (remote) {
-        const remAppts = Array.isArray(remote.appointments) ? remote.appointments : [];
-        const remExps = Array.isArray(remote.expenses)
-          ? remote.expenses.map((e) => ({
-              ...e,
-              category: (e.category as string) === "Nhân công" ? ("Chi phí công thợ" as ExpenseCategory) : e.category,
-            }))
-          : [];
-        setAppointments(remAppts);
-        setExpenses(remExps);
-        setDriveStatus(`Đã đồng bộ từ Google Drive${label ? ` (${label})` : ""} • ${DRIVE_FILE_NAME}`);
-      } else {
-        await uploadDrivePayload(token, {
-          updatedAt: new Date().toISOString(),
-          appointments: latestDataRef.current.appointments,
-          expenses: latestDataRef.current.expenses,
-        });
-        setDriveStatus(`Đã tạo file trên Google Drive${label ? ` (${label})` : ""} • ${DRIVE_FILE_NAME}`);
-      }
-    } catch (err) {
-      setDriveStatus(err instanceof Error ? err.message : "Không đọc được Google Drive");
-    } finally {
-      setIsSyncing(false);
-    }
+    await runSync(token, latestDataRef.current.appointments, latestDataRef.current.expenses, emailLabel, false);
   }
 
   useEffect(() => {
@@ -1068,6 +1308,15 @@ export function App() {
   }
 
   async function persistChanges(nextAppts: Appointment[], nextExps: BoothExpense[]) {
+    const keptIds = new Set([...nextAppts.map((a) => a.id), ...nextExps.map((e) => e.id)]);
+    // Mục được khôi phục (VD: nhập lại file sao lưu) thì không còn tính là đã xóa.
+    keptIds.forEach((id) => deletedIdsRef.current.delete(id));
+    rememberDeletedIds(
+      [...latestDataRef.current.appointments, ...latestDataRef.current.expenses]
+        .map((item) => item.id)
+        .filter((id) => !keptIds.has(id))
+    );
+    markLocalUpdated();
     setAppointments(nextAppts);
     setExpenses(nextExps);
 
@@ -1118,7 +1367,7 @@ export function App() {
 
     const createdList: Appointment[] = bulkPreview.parsed.map((item, idx) => {
       const appt: Appointment = {
-        id: `APT-${Date.now().toString().slice(-4)}${idx}`,
+        id: makeId("APT") + idx,
         serviceContent: item.serviceContent,
         customerName: item.customerName,
         customerPhone: "",
@@ -1190,6 +1439,40 @@ export function App() {
       actualProfit,
     };
   }, [appointments, expenses]);
+
+  const [financeMonth, setFinanceMonth] = useState<string>(() => toDateKey(new Date()).slice(0, 7));
+  const [receiptScope, setReceiptScope] = useState<"month" | "all">("month");
+  const [receiptSearch, setReceiptSearch] = useState<string>("");
+  const [hoverMonth, setHoverMonth] = useState<string | null>(null);
+
+  const customerReceipts = useMemo(() => buildCustomerReceipts(appointments), [appointments]);
+  const monthlyStats = useMemo(() => buildMonthlyStats(appointments, expenses), [appointments, expenses]);
+
+  const monthStat = useMemo(() => {
+    const byMonth = new Map(monthlyStats.map((m) => [m.month, m]));
+    return {
+      current: byMonth.get(financeMonth) || emptyMonthlyStat(financeMonth),
+      previous: byMonth.get(shiftMonth(financeMonth, -1)) || emptyMonthlyStat(shiftMonth(financeMonth, -1)),
+      // 12 tháng tính đến tháng đang chọn, để so sánh
+      last12: Array.from({ length: 12 }, (_, i) => {
+        const key = shiftMonth(financeMonth, i - 11);
+        return byMonth.get(key) || emptyMonthlyStat(key);
+      }),
+    };
+  }, [monthlyStats, financeMonth]);
+
+  const filteredReceipts = useMemo(() => {
+    const q = receiptSearch.trim().toLowerCase();
+    return customerReceipts.filter((r) => {
+      if (receiptScope === "month" && !r.date.startsWith(financeMonth)) return false;
+      if (!q) return true;
+      return (
+        r.customerName.toLowerCase().includes(q) ||
+        r.customerPhone.toLowerCase().includes(q) ||
+        r.serviceContent.toLowerCase().includes(q)
+      );
+    });
+  }, [customerReceipts, receiptScope, receiptSearch, financeMonth]);
 
   const filteredExpenses = useMemo(
     () =>
@@ -1418,7 +1701,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
     }
 
     const created: Appointment = {
-      id: "APT-" + Math.floor(1000 + Math.random() * 9000),
+      id: makeId("APT"),
       serviceContent: serviceContent.trim(),
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
@@ -1456,7 +1739,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
     if (!incTitle.trim() || amt <= 0) return;
 
     const created: BoothExpense = {
-      id: "INC-" + Math.floor(1000 + Math.random() * 9000),
+      id: makeId("INC"),
       date: incDate,
       category: "Thu",
       title: incTitle.trim(),
@@ -1477,7 +1760,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
     if (!expTitle.trim() || amt <= 0) return;
 
     const created: BoothExpense = {
-      id: (expCategory === "Tiền vật tư" ? "MAT-" : "EXP-") + Math.floor(1000 + Math.random() * 9000),
+      id: makeId(expCategory === "Tiền vật tư" ? "MAT" : "EXP"),
       date: expDate,
       category: expCategory,
       title: expTitle.trim(),
@@ -1624,7 +1907,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
       if (a.id !== id) return a;
       const nextInstallments = [
         ...a.installments,
-        { id: String(Date.now()), amount: raw, paidAt: new Date().toISOString().slice(0, 10), note: "Thanh toán đợt" },
+        { id: makeId("PAY"), amount: raw, paidAt: toDateKey(new Date()), note: "Thanh toán đợt" },
       ];
       const updated: Appointment = { ...a, installments: nextInstallments };
       updated.paymentStatus = syncPaymentStatus(updated);
@@ -1648,6 +1931,23 @@ async function handleCreateAppointment(e: React.FormEvent) {
   }
 
   async function handleResetAllToZero() {
+    const total = appointments.length + expenses.length;
+    if (total === 0) {
+      window.alert("Không có dữ liệu nào để xóa.");
+      return;
+    }
+    const syncNote = savedAuth?.autoSyncEnabled
+      ? "\n\nĐang bật đồng bộ Google Drive: dữ liệu trên Drive cũng sẽ bị xóa theo."
+      : "";
+    const first = window.confirm(
+      `Bạn sắp XÓA TOÀN BỘ ${appointments.length} lịch dịch vụ và ${expenses.length} khoản thu/chi.` +
+        syncNote +
+        "\n\nNên bấm \"Xuất JSON\" để sao lưu trước. Tiếp tục xóa?"
+    );
+    if (!first) return;
+    const second = window.confirm("Xác nhận lần cuối: thao tác này KHÔNG thể hoàn tác. Xóa toàn bộ dữ liệu?");
+    if (!second) return;
+
     localStorage.removeItem(APPOINTMENTS_KEY);
     localStorage.removeItem(EXPENSES_KEY);
     setEditingId(null);
@@ -2735,14 +3035,14 @@ async function handleCreateAppointment(e: React.FormEvent) {
       {activeTab === "finance" && (
         <div className="space-y-6">
           <div className="liquid-glass rounded-3xl p-6 space-y-4">
-            <h2 className="text-lg font-bold">Báo cáo tài chính, Chi vật tư, Công thợ & Lợi nhuận</h2>
+            <h2 className="text-lg font-bold">Tổng kết toàn thời gian: Thu, Chi vật tư, Công thợ & Lợi nhuận</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div className="p-4 rounded-2xl bg-white/65">
                 <div className="text-xs text-slate-500">Tổng doanh thu dự kiến</div>
                 <div className="text-xl font-bold mt-1">{formatVND(financialSummary.totalExpectedIncome)}</div>
               </div>
               <div className="p-4 rounded-2xl bg-white/65">
-                <div className="text-xs text-slate-500">Đã thu thực tế</div>
+                <div className="text-xs text-slate-500">Đã thu thực tế (từ khách + thu khác)</div>
                 <div className="text-xl font-bold text-emerald-700 mt-1">{formatVND(financialSummary.totalActualReceived)}</div>
               </div>
               <div className="p-4 rounded-2xl bg-emerald-50/75 border border-emerald-200/70">
@@ -2790,7 +3090,369 @@ async function handleCreateAppointment(e: React.FormEvent) {
             </div>
           </div>
 
-                    <form onSubmit={handleCreateIncome} className="liquid-glass rounded-3xl p-6 space-y-4">
+          {/* ===== Tổng quan thu chi theo tháng ===== */}
+          <div className="liquid-glass rounded-3xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold">Tổng quan thu chi theo tháng</h2>
+              <div className="flex items-center gap-1 liquid-glass rounded-2xl p-1">
+                <button
+                  type="button"
+                  aria-label="Tháng trước"
+                  onClick={() => setFinanceMonth(shiftMonth(financeMonth, -1))}
+                  className="p-1.5 rounded-xl hover:bg-white/70 cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <input
+                  type="month"
+                  value={financeMonth}
+                  onChange={(e) => e.target.value && setFinanceMonth(e.target.value)}
+                  className="px-2 py-1 rounded-xl bg-white/80 text-sm font-semibold"
+                />
+                <button
+                  type="button"
+                  aria-label="Tháng sau"
+                  onClick={() => setFinanceMonth(shiftMonth(financeMonth, 1))}
+                  className="p-1.5 rounded-xl hover:bg-white/70 cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200/80">
+                <div className="text-xs text-emerald-800">Thu từ khách hàng (cọc + thanh toán)</div>
+                <div className="text-xl font-bold text-emerald-900 mt-1">{formatVND(monthStat.current.customerIncome)}</div>
+                <ChangeBadge current={monthStat.current.customerIncome} previous={monthStat.previous.customerIncome} />
+              </div>
+              <div className="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200/60">
+                <div className="text-xs text-emerald-800">Thu khác (in thiệp, in ảnh...)</div>
+                <div className="text-xl font-bold text-emerald-900 mt-1">{formatVND(monthStat.current.otherIncome)}</div>
+                <ChangeBadge current={monthStat.current.otherIncome} previous={monthStat.previous.otherIncome} />
+              </div>
+              <div className="p-4 rounded-2xl bg-amber-50/80 border border-amber-200/80">
+                <div className="text-xs text-amber-800">Tổng chi</div>
+                <div className="text-xl font-bold text-amber-900 mt-1">{formatVND(monthStat.current.totalExpense)}</div>
+                <div className="text-[11px] text-amber-900/80">
+                  Vật tư {formatVND(monthStat.current.material)} • Công thợ {formatVND(monthStat.current.labor)} • Khác{" "}
+                  {formatVND(monthStat.current.other)}
+                </div>
+                <ChangeBadge current={monthStat.current.totalExpense} previous={monthStat.previous.totalExpense} inverse />
+              </div>
+              <div className="p-4 rounded-2xl bg-sky-50/80 border border-sky-200/80">
+                <div className="text-xs text-sky-800">Lãi / Lỗ tháng (Tổng thu − Tổng chi)</div>
+                <div
+                  className={`text-xl font-bold mt-1 ${monthStat.current.profit >= 0 ? "text-sky-800" : "text-rose-600"}`}
+                >
+                  {formatVND(monthStat.current.profit)}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  Tổng thu {formatVND(monthStat.current.totalIncome)}
+                  {monthStat.current.totalIncome > 0 &&
+                    ` • Biên lãi ${((monthStat.current.profit / monthStat.current.totalIncome) * 100).toLocaleString("en-US", {
+                      maximumFractionDigits: 1,
+                    })}%`}
+                </div>
+                <ChangeBadge current={monthStat.current.profit} previous={monthStat.previous.profit} />
+              </div>
+            </div>
+          </div>
+
+          {/* ===== So sánh thu chi 12 tháng ===== */}
+          <div className="liquid-glass rounded-3xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold">So sánh thu chi 12 tháng gần nhất</h2>
+              <div className="flex items-center gap-4 text-xs text-slate-700">
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-3 h-3 rounded-sm" style={{ background: "#059669" }} />
+                  Tổng thu (cột trái)
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-3 h-3 rounded-sm" style={{ background: "#d97706" }} />
+                  Tổng chi (cột phải)
+                </span>
+              </div>
+            </div>
+            {(() => {
+              const data = monthStat.last12;
+              const maxVal = Math.max(1, ...data.map((m) => Math.max(m.totalIncome, m.totalExpense)));
+              const W = 720;
+              const H = 240;
+              const padL = 8;
+              const padB = 28;
+              const padT = 12;
+              const plotH = H - padB - padT;
+              const groupW = (W - padL * 2) / data.length;
+              const barW = Math.min(22, (groupW - 10) / 2);
+              const y = (v: number) => padT + plotH - (v / maxVal) * plotH;
+              const barPath = (x: number, v: number) => {
+                const h = Math.max(0, (v / maxVal) * plotH);
+                if (h < 1) return "";
+                const r = Math.min(4, h, barW / 2);
+                const top = padT + plotH - h;
+                const bottom = padT + plotH;
+                return `M${x},${bottom} V${top + r} Q${x},${top} ${x + r},${top} H${x + barW - r} Q${x + barW},${top} ${
+                  x + barW
+                },${top + r} V${bottom} Z`;
+              };
+              const hovered = data.find((m) => m.month === hoverMonth) || null;
+              const hoveredIdx = hovered ? data.indexOf(hovered) : -1;
+              return (
+                <div className="relative">
+                  <svg
+                    viewBox={`0 0 ${W} ${H}`}
+                    className="w-full h-auto"
+                    role="img"
+                    aria-label="Biểu đồ so sánh tổng thu và tổng chi theo tháng"
+                  >
+                    {[0.25, 0.5, 0.75, 1].map((t) => (
+                      <line key={t} x1={padL} x2={W - padL} y1={y(maxVal * t)} y2={y(maxVal * t)} stroke="#e2e8f0" strokeWidth={1} />
+                    ))}
+                    <line x1={padL} x2={W - padL} y1={padT + plotH} y2={padT + plotH} stroke="#94a3b8" strokeWidth={1} />
+                    {data.map((m, i) => {
+                      const gx = padL + i * groupW;
+                      const x1 = gx + groupW / 2 - barW - 1;
+                      const x2 = gx + groupW / 2 + 1;
+                      const isSel = m.month === financeMonth;
+                      return (
+                        <g key={m.month}>
+                          {hoverMonth === m.month && (
+                            <rect x={gx + 2} y={padT} width={groupW - 4} height={plotH} fill="#0f172a" opacity={0.05} rx={6} />
+                          )}
+                          <path d={barPath(x1, m.totalIncome)} fill="#059669" />
+                          <path d={barPath(x2, m.totalExpense)} fill="#d97706" />
+                          <text
+                            x={gx + groupW / 2}
+                            y={H - 9}
+                            textAnchor="middle"
+                            fontSize={11}
+                            fontWeight={isSel ? 700 : 400}
+                            fill={isSel ? "#0f172a" : "#64748b"}
+                          >
+                            {`T${Number(m.month.slice(5))}/${m.month.slice(2, 4)}`}
+                          </text>
+                          <rect
+                            x={gx}
+                            y={0}
+                            width={groupW}
+                            height={H}
+                            fill="transparent"
+                            style={{ cursor: "pointer" }}
+                            onMouseEnter={() => setHoverMonth(m.month)}
+                            onMouseLeave={() => setHoverMonth(null)}
+                            onClick={() => setFinanceMonth(m.month)}
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                  {hovered && (
+                    <div
+                      className="pointer-events-none absolute top-0 z-10 rounded-xl bg-white shadow-lg border border-slate-200 px-3 py-2 text-xs space-y-0.5 min-w-[180px]"
+                      style={{
+                        left: `${((padL + (hoveredIdx + 0.5) * groupW) / W) * 100}%`,
+                        transform: hoveredIdx > data.length / 2 ? "translateX(-105%)" : "translateX(5%)",
+                      }}
+                    >
+                      <div className="font-bold text-slate-900">{formatMonthLabel(hovered.month)}</div>
+                      <div className="flex justify-between gap-3">
+                        <span className="flex items-center gap-1">
+                          <span className="inline-block w-2 h-2 rounded-sm" style={{ background: "#059669" }} />
+                          Tổng thu
+                        </span>
+                        <strong className="text-slate-900">{formatVND(hovered.totalIncome)}</strong>
+                      </div>
+                      <div className="flex justify-between gap-3 text-slate-600">
+                        <span className="pl-3">Từ khách</span>
+                        <span>{formatVND(hovered.customerIncome)}</span>
+                      </div>
+                      <div className="flex justify-between gap-3">
+                        <span className="flex items-center gap-1">
+                          <span className="inline-block w-2 h-2 rounded-sm" style={{ background: "#d97706" }} />
+                          Tổng chi
+                        </span>
+                        <strong className="text-slate-900">{formatVND(hovered.totalExpense)}</strong>
+                      </div>
+                      <div className="flex justify-between gap-3 border-t border-slate-100 pt-0.5">
+                        <span>Lãi / Lỗ</span>
+                        <strong className={hovered.profit >= 0 ? "text-slate-900" : "text-rose-600"}>
+                          {formatVND(hovered.profit)}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+            <p className="text-[11px] text-slate-500">Bấm vào một tháng trên biểu đồ hoặc trong bảng để xem chi tiết tháng đó.</p>
+
+            <div className="overflow-x-auto rounded-2xl bg-white/70">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-slate-500 border-b border-slate-200">
+                    <th className="px-3 py-2 font-semibold">Tháng</th>
+                    <th className="px-3 py-2 font-semibold text-right">Thu từ khách</th>
+                    <th className="px-3 py-2 font-semibold text-right">Thu khác</th>
+                    <th className="px-3 py-2 font-semibold text-right">Tổng thu</th>
+                    <th className="px-3 py-2 font-semibold text-right">Tổng chi</th>
+                    <th className="px-3 py-2 font-semibold text-right">Lãi / Lỗ</th>
+                    <th className="px-3 py-2 font-semibold text-right">Lãi so với tháng trước</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthStat.last12
+                    .map((m, i, arr) => ({ m, prev: i > 0 ? arr[i - 1] : null }))
+                    .reverse()
+                    .map(({ m, prev }) => {
+                      const empty = m.totalIncome === 0 && m.totalExpense === 0;
+                      const prevProfit = prev ? prev.profit : 0;
+                      const diff = m.profit - prevProfit;
+                      const showDiff = prev !== null && !(empty && prevProfit === 0);
+                      return (
+                        <tr
+                          key={m.month}
+                          onClick={() => setFinanceMonth(m.month)}
+                          className={`border-b border-slate-100 last:border-0 cursor-pointer hover:bg-white ${
+                            m.month === financeMonth ? "bg-sky-50/80 font-semibold" : ""
+                          } ${empty ? "text-slate-400" : "text-slate-800"}`}
+                        >
+                          <td className="px-3 py-2 whitespace-nowrap">{formatMonthLabel(m.month)}</td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">{formatVND(m.customerIncome)}</td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">{formatVND(m.otherIncome)}</td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">{formatVND(m.totalIncome)}</td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">{formatVND(m.totalExpense)}</td>
+                          <td className={`px-3 py-2 text-right whitespace-nowrap ${m.profit < 0 ? "text-rose-600" : ""}`}>
+                            {formatVND(m.profit)}
+                          </td>
+                          <td
+                            className={`px-3 py-2 text-right whitespace-nowrap ${
+                              !showDiff ? "" : diff > 0 ? "text-emerald-700" : diff < 0 ? "text-rose-600" : ""
+                            }`}
+                          >
+                            {!showDiff ? "—" : `${diff > 0 ? "▲ +" : diff < 0 ? "▼ " : ""}${formatVND(diff)}`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* ===== Thu tiền từ khách hàng ===== */}
+          <div className="liquid-glass rounded-3xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">Thu tiền từ khách hàng</h2>
+                <p className="text-xs text-slate-600">
+                  Gồm tiền đặt cọc và các đợt thanh toán đã ghi ở tab Lịch dịch vụ (không gồm lịch đã hủy).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="liquid-glass rounded-2xl p-1 flex items-center gap-1">
+                  {(
+                    [
+                      ["month", formatMonthLabel(financeMonth)],
+                      ["all", "Tất cả"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setReceiptScope(key)}
+                      className={`px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                        receiptScope === key ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-white/60"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="liquid-glass rounded-2xl px-3.5 py-2 flex items-center gap-2 min-w-[210px]">
+                  <Search className="w-4 h-4 text-slate-400" />
+                  <input
+                    placeholder="Tìm tên khách, SĐT, dịch vụ..."
+                    value={receiptSearch}
+                    onChange={(e) => setReceiptSearch(e.target.value)}
+                    className="w-full bg-transparent text-sm focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+              <span>
+                Đã thu:{" "}
+                <strong className="text-emerald-700">{formatVND(filteredReceipts.reduce((s, r) => s + r.amount, 0))}</strong>
+              </span>
+              <span className="text-slate-600">
+                Đặt cọc: {formatVND(filteredReceipts.filter((r) => r.kind === "Đặt cọc").reduce((s, r) => s + r.amount, 0))}
+              </span>
+              <span className="text-slate-600">
+                Thanh toán đợt:{" "}
+                {formatVND(filteredReceipts.filter((r) => r.kind === "Thanh toán đợt").reduce((s, r) => s + r.amount, 0))}
+              </span>
+              <span className="text-slate-600">{filteredReceipts.length} khoản</span>
+            </div>
+
+            {filteredReceipts.length === 0 ? (
+              <div className="rounded-2xl bg-white/60 p-5 text-center text-sm text-slate-500">
+                Chưa có khoản thu từ khách nào
+                {receiptScope === "month" ? ` trong ${formatMonthLabel(financeMonth).toLowerCase()}` : ""}.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-2xl bg-white/70 max-h-[420px] overflow-y-auto">
+                <table className="w-full text-sm">
+                  <thead className="sticky top-0 bg-white">
+                    <tr className="text-left text-xs text-slate-500 border-b border-slate-200">
+                      <th className="px-3 py-2 font-semibold">Ngày thu</th>
+                      <th className="px-3 py-2 font-semibold">Khách hàng</th>
+                      <th className="px-3 py-2 font-semibold">Dịch vụ</th>
+                      <th className="px-3 py-2 font-semibold">Loại</th>
+                      <th className="px-3 py-2 font-semibold text-right">Số tiền</th>
+                      <th className="px-3 py-2 font-semibold text-right">Khách còn nợ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredReceipts.map((r) => {
+                      const appt = appointments.find((a) => a.id === r.appointmentId);
+                      const remaining = appt ? getRemainingAmount(appt) : 0;
+                      return (
+                        <tr key={r.id} className="border-b border-slate-100 last:border-0 text-slate-800">
+                          <td className="px-3 py-2 whitespace-nowrap">{formatDateDMY(r.date)}</td>
+                          <td className="px-3 py-2">
+                            <div className="font-semibold">{r.customerName || "—"}</div>
+                            {r.customerPhone && <div className="text-xs text-slate-500">{r.customerPhone}</div>}
+                          </td>
+                          <td className="px-3 py-2">{r.serviceContent}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span
+                              className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
+                                r.kind === "Đặt cọc" ? "bg-sky-100 text-sky-900" : "bg-emerald-100 text-emerald-900"
+                              }`}
+                            >
+                              {r.kind}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-emerald-700 whitespace-nowrap">
+                            {formatVND(r.amount)}
+                          </td>
+                          <td
+                            className={`px-3 py-2 text-right whitespace-nowrap ${remaining > 0 ? "text-rose-600" : "text-slate-400"}`}
+                          >
+                            {remaining > 0 ? formatVND(remaining) : "Đã đủ"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleCreateIncome} className="liquid-glass rounded-3xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold text-lg text-slate-900">
                 <Receipt className="w-5 h-5 text-emerald-700" />
@@ -2860,7 +3522,8 @@ async function handleCreateAppointment(e: React.FormEvent) {
                 onChange={(e) => setExpCategory(e.target.value as ExpenseCategory)}
                 className="px-4 py-2.5 rounded-2xl bg-white/80 border border-white text-sm font-medium"
               >
-                <option value="Thu">Thu (In Thiệp, in ảnh, ảnh thẻ, thu nhập khác...)</option>`n                <option value="Tiền vật tư">Tiền vật tư (giấy in, mực, đạo cụ...)</option>
+                <option value="Thu">Thu (In Thiệp, in ảnh, ảnh thẻ, thu nhập khác...)</option>
+                <option value="Tiền vật tư">Tiền vật tư (giấy in, mực, đạo cụ...)</option>
                 <option value="Chi phí công thợ">Chi phí công thợ (trực booth, vận chuyển, dựng...)</option>
                 <option value="Khác">Chi phí khác</option>
               </select>
@@ -2970,7 +3633,8 @@ async function handleCreateAppointment(e: React.FormEvent) {
                             }
                             className="px-3 py-2 rounded-xl bg-white/85 border border-white text-sm"
                           >
-                            <option value="Thu">Thu (In Thiệp, in ảnh, ảnh thẻ...)</option>`n                            <option value="Tiền vật tư">Tiền vật tư</option>
+                            <option value="Thu">Thu (In Thiệp, in ảnh, ảnh thẻ...)</option>
+                            <option value="Tiền vật tư">Tiền vật tư</option>
                             <option value="Chi phí công thợ">Chi phí công thợ</option>
                             <option value="Khác">Khác</option>
                           </select>
@@ -2992,7 +3656,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
                           />
                           <input
                             type="date"
-                            value={formatDateDMY(editExpForm.date)}
+                            value={editExpForm.date}
                             onChange={(e) => setEditExpForm({ ...editExpForm, date: e.target.value })}
                             className="px-3 py-2 rounded-xl bg-white/85 border border-white text-sm"
                           />
@@ -3158,11 +3822,11 @@ async function handleCreateAppointment(e: React.FormEvent) {
             
             <button
               type="button"
-              onClick={() => exportToXLSM(appointments, expenses)}
+              onClick={() => exportToXLSX(appointments, expenses)}
               className="flex items-center gap-2 px-4 py-2 rounded-2xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>Xuất Excel (.xlsm)</span>
+              <span>Xuất Excel (.xlsx)</span>
             </button>
             <button
               type="button"
@@ -3287,7 +3951,7 @@ async function handleCreateAppointment(e: React.FormEvent) {
 
 
 
-function exportToXLSM(rowsData: any[] = [], expData: any[] = []) {
+function exportToXLSX(rowsData: any[] = [], expData: any[] = []) {
   const apptList = Array.isArray(rowsData) ? rowsData : [];
   const finList = Array.isArray(expData) ? expData : [];
 
@@ -3372,7 +4036,7 @@ function exportToXLSM(rowsData: any[] = [], expData: any[] = []) {
     parts.push(toArrayBuffer(eocd));
 
     return new Blob(parts, {
-      type: "application/vnd.ms-excel.sheet.macroEnabled.12",
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     });
   }
 
@@ -3470,15 +4134,54 @@ function exportToXLSM(rowsData: any[] = [], expData: any[] = []) {
     ]),
   ];
 
-  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-xmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-xmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-xmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>`;
-  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
-  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="LichDichVu" sheetId="1" r:id="rId1"/><sheet name="ThuChi" sheetId="2" r:id="rId2"/></sheets></workbook>`;
-  const workbookRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId4" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>`;
-  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>`;
-  const vbaStub = new Uint8Array([
-    0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  ]);
+  const receiptRows: Array<Array<string | number>> = [
+    ["Ngày thu (dd/mm/yyyy)", "Khách hàng", "SĐT", "Dịch vụ", "Loại khoản", "Số tiền", "Ghi chú"],
+    ...buildCustomerReceipts(apptList as Appointment[]).map((r) => [
+      formatDateDMY(r.date),
+      r.customerName,
+      r.customerPhone,
+      r.serviceContent,
+      r.kind,
+      r.amount,
+      r.note,
+    ]),
+  ];
+
+  const monthlyRows: Array<Array<string | number>> = [
+    ["Tháng", "Thu từ khách", "Thu khác", "Tổng thu", "Chi vật tư", "Chi công thợ", "Chi khác", "Tổng chi", "Lãi / Lỗ"],
+    ...buildMonthlyStats(apptList as Appointment[], finList as BoothExpense[]).map((m) => [
+      formatMonthLabel(m.month),
+      m.customerIncome,
+      m.otherIncome,
+      m.totalIncome,
+      m.material,
+      m.labor,
+      m.other,
+      m.totalExpense,
+      m.profit,
+    ]),
+  ];
+
+  const sheets: Array<{ name: string; rows: Array<Array<string | number>> }> = [
+    { name: "LichDichVu", rows: scheduleRows },
+    { name: "ThuChi", rows: financeRows },
+    { name: "ThuTuKhach", rows: receiptRows },
+    { name: "TheoThang", rows: monthlyRows },
+  ];
+
+  const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const CT = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${CT}.sheet.main+xml"/>${sheets
+    .map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}.worksheet+xml"/>`)
+    .join("")}<Override PartName="/xl/styles.xml" ContentType="${CT}.styles+xml"/></Types>`;
+  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${sheets
+    .map((sh, i) => `<sheet name="${sh.name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
+    .join("")}</sheets></workbook>`;
+  const workbookRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets
+    .map((_, i) => `<Relationship Id="rId${i + 1}" Type="${R}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`)
+    .join("")}<Relationship Id="rId${sheets.length + 1}" Type="${R}/styles" Target="styles.xml"/></Relationships>`;
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
 
   const blob = buildZipArchive([
     { name: "[Content_Types].xml", content: encoder.encode(contentTypesXml) },
@@ -3486,16 +4189,17 @@ function exportToXLSM(rowsData: any[] = [], expData: any[] = []) {
     { name: "xl/workbook.xml", content: encoder.encode(workbookXml) },
     { name: "xl/_rels/workbook.xml.rels", content: encoder.encode(workbookRelsXml) },
     { name: "xl/styles.xml", content: encoder.encode(stylesXml) },
-    { name: "xl/worksheets/sheet1.xml", content: encoder.encode(buildSheetXml(scheduleRows)) },
-    { name: "xl/worksheets/sheet2.xml", content: encoder.encode(buildSheetXml(financeRows)) },
-    { name: "xl/vbaProject.bin", content: vbaStub },
+    ...sheets.map((sh, i) => ({
+      name: `xl/worksheets/sheet${i + 1}.xml`,
+      content: encoder.encode(buildSheetXml(sh.rows)),
+    })),
   ]);
 
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   const stamp = typeof toDateKey === "function" ? toDateKey(new Date()) : new Date().toISOString().slice(0, 10);
-  link.download = `LIT_Schedule_${stamp}.xlsm`;
+  link.download = `LIT_Schedule_${stamp}.xlsx`;
   link.click();
   URL.revokeObjectURL(url);
 }
