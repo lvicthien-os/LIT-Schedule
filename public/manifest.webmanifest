@@ -1,0 +1,19 @@
+{
+  "name": "LIT Schedule - Quản lý Lịch & Tài chính",
+  "short_name": "LIT Schedule",
+  "description": "Giải pháp quản lý lịch dịch vụ, khách hàng và tài chính thông minh từ LIT STUDIO.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f0fdfa",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "./pwa-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
