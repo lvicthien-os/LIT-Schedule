@@ -1,4 +1,4 @@
-const CACHE_NAME = "lit-schedule-pwa-v1";
+const CACHE_NAME = "lit-schedule-pwa-v2";
 const CORE_ASSETS = ["./", "./index.html", "./manifest.webmanifest", "./pwa-icon.svg"];
 
 self.addEventListener("install", (event) => {
