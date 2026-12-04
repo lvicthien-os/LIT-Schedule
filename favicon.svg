@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e293b"/>
+      <stop offset="1" stop-color="#020617"/>
+    </linearGradient>
+    <linearGradient id="gold" gradientUnits="userSpaceOnUse" x1="96" y1="80" x2="416" y2="412">
+      <stop offset="0" stop-color="#fcd34d"/>
+      <stop offset="0.5" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#eab308"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)"/>
+  <!-- khung lịch -->
+  <rect x="104" y="124" width="304" height="276" rx="40" fill="none" stroke="url(#gold)" stroke-width="24"/>
+  <line x1="104" y1="196" x2="408" y2="196" stroke="url(#gold)" stroke-width="24"/>
+  <line x1="184" y1="92" x2="184" y2="148" stroke="url(#gold)" stroke-width="28" stroke-linecap="round"/>
+  <line x1="328" y1="92" x2="328" y2="148" stroke="url(#gold)" stroke-width="28" stroke-linecap="round"/>
+  <!-- chữ LIT dựng bằng hình khối để không phụ thuộc font -->
+  <g fill="url(#gold)">
+    <!-- L -->
+    <rect x="150" y="236" width="30" height="128" rx="6"/>
+    <rect x="150" y="334" width="76" height="30" rx="6"/>
+    <!-- I -->
+    <rect x="244" y="236" width="30" height="128" rx="6"/>
+    <!-- T -->
+    <rect x="294" y="236" width="86" height="30" rx="6"/>
+    <rect x="322" y="236" width="30" height="128" rx="6"/>
+  </g>
+</svg>
